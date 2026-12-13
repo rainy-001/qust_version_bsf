@@ -48,8 +48,10 @@ void OSTaskInit()
     osThreadDef(robottask, StartROBOTTASK, osPriorityNormal, 0, 1024);
     robotTaskHandle = osThreadCreate(osThread(robottask), NULL);
 
+#ifndef GIMBAL_BOARD // 裁判系统在底盘板初始化,云台板没有UITaskInit,不能创建UI任务
     osThreadDef(uitask, StartUITASK, osPriorityNormal, 0, 512);
     uiTaskHandle = osThreadCreate(osThread(uitask), NULL);
+#endif
 
     HTMotorControlInit(); // 没有注册HT电机则不会执行
 }

@@ -338,7 +338,7 @@ $(BUILD_DIR):
 # clean up
 #######################################
 clean:
-	rd $(BUILD_DIR) /s/q
+	rm -rf $(BUILD_DIR)
 
 
 #######################################
@@ -350,8 +350,13 @@ clean:
 #######################################
 # download directl without debugging
 #######################################
+# DAP-Link 烧录:先 reset 到已知状态,再降速写 flash,最后校验并复位运行
+# 旧命令(芯片状态不干净时容易 timeout waiting for algorithm,且默认不校验):
+#   openocd -f openocd_dap.cfg -c init -c halt -c "flash write_image erase ..." -c reset -c shutdown
+OPENOCD_SPEED ?= 1000
+
 download_dap:
-	openocd -f openocd_dap.cfg -c init -c halt -c "flash write_image erase $(BUILD_DIR)/$(TARGET).bin 0x08000000" -c reset -c shutdown
+	openocd -f openocd_dap.cfg -c "init" -c "reset init" -c "adapter speed $(OPENOCD_SPEED)" -c "program $(BUILD_DIR)/$(TARGET).bin 0x08000000 verify reset exit"
 download_jlink:
 	JFlash -openprj'stm32.jflash' -open'$(BUILD_DIR)/$(TARGET).hex',0x8000000 -auto -startapp -exit
 

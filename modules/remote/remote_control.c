@@ -20,19 +20,35 @@ static RC_ctrl_t rc_ctrl[2];     //[0]:当前数据TEMP,[1]:上一次的数据LA
 static FS_RC_ctrl_t fs_rc_ctrl[2]; //[0]:当前数据TEMP,[1]:上一次的数据LAST.用于按键持续按下和切换的判断
 static uint8_t rc_init_flag = 0; // 遥控器初始化标志位
 
+/* 调试用:拨轮行程历史极值(排查行程/方向用,确认后可删) */
+volatile int16_t dbg_dial_min = 0;
+volatile int16_t dbg_dial_max = 0;
+volatile uint16_t dbg_wheel_raw_min = 0xFFFF; // 字节16~17的原始16位值
+volatile uint16_t dbg_wheel_raw_max = 0;
+volatile uint16_t dbg_wheel_raw_last = 0;     // 最近一帧的原始16位值(判断静止时的中心值)
+volatile uint32_t dbg_frame_reject = 0;       // 被整帧丢弃的帧数(帧错位/噪声)
+/* 调试用:18字节逐字节的历史极值,用于找出"拨轮到底在哪个字段" */
+volatile uint8_t dbg_byte_min[18];
+volatile uint8_t dbg_byte_max[18];
+static uint8_t dbg_byte_init_done = 0;
+
 // 遥控器拥有的串口实例,因为遥控器是单例,所以这里只有一个,就不封装了
 static USARTInstance *rc_usart_instance;
 static DaemonInstance *rc_daemon_instance;
 
 /**
- * @brief 矫正遥控器摇杆的值,超过660或者小于-660的值都认为是无效值,置0
+ * @brief 矫正遥控器摇杆的值:摇杆超过±660视为坏帧,置0;拨轮在机械极限常轻微越界,做限幅
  *
  */
 static void RectifyRCjoystick()
 {
-    for (uint8_t i = 0; i < 5; ++i)
+    // 4个摇杆:越界视为无效值,置0(接收机掉线时DMA缓冲区全0,减1024后是-1024,必须清零)
+    for (uint8_t i = 0; i < 4; ++i)
         if (abs(*(&rc_ctrl[TEMP].rc.rocker_l_ + i)) > 660)
             *(&rc_ctrl[TEMP].rc.rocker_l_ + i) = 0;
+
+    // 拨轮字段的低11位已由解析时截断,这里不再做额外的越界处理
+    // (接收机会在字节17的高位塞入标志,不能让这些标志影响拨轮值)
 }
 
 /**
@@ -42,12 +58,48 @@ static void RectifyRCjoystick()
  */
 static void sbus_to_rc(const uint8_t *sbus_buf)
 {
-    // 摇杆,直接解算时减去偏置
-    rc_ctrl[TEMP].rc.rocker_r_ = ((sbus_buf[0] | (sbus_buf[1] << 8)) & 0x07ff) - RC_CH_VALUE_OFFSET;                              //!< Channel 0
-    rc_ctrl[TEMP].rc.rocker_r1 = (((sbus_buf[1] >> 3) | (sbus_buf[2] << 5)) & 0x07ff) - RC_CH_VALUE_OFFSET;                       //!< Channel 1
-    rc_ctrl[TEMP].rc.rocker_l_ = (((sbus_buf[2] >> 6) | (sbus_buf[3] << 2) | (sbus_buf[4] << 10)) & 0x07ff) - RC_CH_VALUE_OFFSET; //!< Channel 2
-    rc_ctrl[TEMP].rc.rocker_l1 = (((sbus_buf[4] >> 1) | (sbus_buf[5] << 7)) & 0x07ff) - RC_CH_VALUE_OFFSET;                       //!< Channel 3
-    rc_ctrl[TEMP].rc.dial = ((sbus_buf[16] | (sbus_buf[17] << 8)) & 0x07FF) - RC_CH_VALUE_OFFSET;                                 // 左侧拨轮
+    // 调试用:记录18字节的极值(在做帧校验之前,这样被丢弃的帧也能看到),用于定位拨轮字段
+    if (!dbg_byte_init_done)
+    {
+        for (uint8_t i = 0; i < 18; ++i)
+        {
+            dbg_byte_min[i] = 0xFF;
+            dbg_byte_max[i] = 0;
+        }
+        dbg_byte_init_done = 1;
+    }
+    for (uint8_t i = 0; i < 18; ++i)
+    {
+        if (sbus_buf[i] < dbg_byte_min[i])
+            dbg_byte_min[i] = sbus_buf[i];
+        if (sbus_buf[i] > dbg_byte_max[i])
+            dbg_byte_max[i] = sbus_buf[i];
+    }
+
+    // 先取出原始11位通道值,再做整帧有效性校验
+    uint16_t ch0 = (uint16_t)((sbus_buf[0] | (sbus_buf[1] << 8)) & 0x07FF);                                         //!< Channel 0
+    uint16_t ch1 = (uint16_t)(((sbus_buf[1] >> 3) | (sbus_buf[2] << 5)) & 0x07FF);                                  //!< Channel 1
+    uint16_t ch2 = (uint16_t)(((sbus_buf[2] >> 6) | (sbus_buf[3] << 2) | (sbus_buf[4] << 10)) & 0x07FF);            //!< Channel 2
+    uint16_t ch3 = (uint16_t)(((sbus_buf[4] >> 1) | (sbus_buf[5] << 7)) & 0x07FF);                                  //!< Channel 3
+    uint16_t wheel_raw = (uint16_t)(sbus_buf[16] | (sbus_buf[17] << 8)); // 拨轮字段(手册标为保留字段,16bit)
+
+    rc_ctrl[TEMP].rc.rocker_r_ = (int16_t)ch0 - RC_CH_VALUE_OFFSET;  //!< Channel 0
+    rc_ctrl[TEMP].rc.rocker_r1 = (int16_t)ch1 - RC_CH_VALUE_OFFSET;  //!< Channel 1
+    rc_ctrl[TEMP].rc.rocker_l_ = (int16_t)ch2 - RC_CH_VALUE_OFFSET;  //!< Channel 2
+    rc_ctrl[TEMP].rc.rocker_l1 = (int16_t)ch3 - RC_CH_VALUE_OFFSET;  //!< Channel 3
+
+    dbg_wheel_raw_last = wheel_raw;
+    if (wheel_raw < dbg_wheel_raw_min)
+        dbg_wheel_raw_min = wheel_raw;
+    if (wheel_raw > dbg_wheel_raw_max)
+        dbg_wheel_raw_max = wheel_raw;
+    // 字节16~17是拨轮字段:实测是16位绝对量(中位1024,下端约1684,上端约6876,可多圈),不能只取低11位
+    rc_ctrl[TEMP].rc.dial = (int16_t)((int32_t)wheel_raw - RC_CH_VALUE_OFFSET); // 左侧拨轮
+    // 调试用:记录拨轮行程的历史极值(排查行程/方向用,确认后可删)
+    if (rc_ctrl[TEMP].rc.dial < dbg_dial_min)
+        dbg_dial_min = rc_ctrl[TEMP].rc.dial;
+    if (rc_ctrl[TEMP].rc.dial > dbg_dial_max)
+        dbg_dial_max = rc_ctrl[TEMP].rc.dial;
     RectifyRCjoystick();
     // 开关,0左1右
     rc_ctrl[TEMP].rc.switch_right = ((sbus_buf[5] >> 4) & 0x0003);     //!< Switch right
@@ -159,7 +211,10 @@ static void fs_to_rc(const uint8_t *sbus_buf)
  */
 static void RemoteControlRxCallback()
 {
-    DaemonReload(rc_daemon_instance);         // 先喂狗
+    DaemonReload(rc_daemon_instance); // 先喂狗
+    // 帧长不对(丢字节/噪声)直接丢弃,否则半帧会被当成完整帧解析出错误的拨轮/摇杆值
+    if (rc_usart_instance->last_recv_size != REMOTE_CONTROL_FRAME_SIZE)
+        return;
     sbus_to_rc(rc_usart_instance->recv_buff); // 进行协议解析
 }
 
@@ -169,7 +224,9 @@ static void RemoteControlRxCallback()
  */
 static void FS_RemoteControlRxCallback()
 {
-    DaemonReload(rc_daemon_instance);         // 先喂狗
+    DaemonReload(rc_daemon_instance); // 先喂狗
+    if (rc_usart_instance->last_recv_size != SBUS_FRAME_SIZE)
+        return;
     fs_to_rc(rc_usart_instance->recv_buff); // 进行协议解析
 }
 

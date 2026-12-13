@@ -183,7 +183,7 @@ $(BUILD_DIR):
 # clean up
 #######################################
 clean:
-	rd $(BUILD_DIR) /s/q
+	rm -rf $(BUILD_DIR)
 
 
 #######################################
@@ -195,8 +195,10 @@ clean:
 #######################################
 # download directl without debugging
 #######################################
+OPENOCD_SPEED ?= 1000
+
 download_dap:
-	openocd -f openocd_dap.cfg -c init -c halt -c "flash write_image erase $(BUILD_DIR)/$(TARGET).bin 0x08000000" -c reset -c shutdown
+	openocd -f openocd_dap.cfg -c "init" -c "reset init" -c "adapter speed $(OPENOCD_SPEED)" -c "program $(BUILD_DIR)/$(TARGET).bin 0x08000000 verify reset exit"
 download_jlink:
 	JFlash -openprj'stm32.jflash' -open'$(BUILD_DIR)/$(TARGET).hex',0x8000000 -auto -startapp -exit
 

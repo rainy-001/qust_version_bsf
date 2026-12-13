@@ -45,6 +45,8 @@ static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
 static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
 
 static Robot_Status_e robot_state; // 机器人整体工作状态
+static uint8_t fric_latched = 0;   // 摩擦轮开关锁存:向下拨过-400一次翻转一次
+volatile uint32_t dbg_fric_toggles = 0; // 调试:翻转次数
 
 BMI088Instance *bmi088_test; // 云台IMU
 BMI088_Data_t bmi088_data;
@@ -189,16 +191,75 @@ static void RemoteControlSet()
     else
         ; // 弹舱舵机控制,待添加servo_motor模块,关闭
 
-    // 摩擦轮控制,拨轮向上打为负,向下为正
-    if (rc_data[TEMP].rc.dial < -100) // 向上超过100,打开摩擦轮
-        shoot_cmd_send.friction_mode = FRICTION_ON;
+    // 发射参数:拨轮只用上拨(正值),下端不再使用
+    //   上拨到连发阈值(>=4500):刚进入打一发(单发);停留超过200ms转为连发;离开即停
+    const int16_t dial = rc_data[TEMP].rc.dial;
+    const float now_ms = DWT_GetTimeline_ms();
+
+    // 摩擦轮开关:向下拨过 -400 一次翻转一次
+    //   加了两道去抖:①必须先回到中位(|dial|<150)才允许下次触发 ②两次翻转至少间隔300ms
+    //   否则拨轮回弹/数值跳变会被当成多次"向下拨",一次拨动就翻转了两次,摩擦轮看起来只转一下
+    static uint8_t fric_armed = 1;
+    static float fric_lock_ms = 0.0f;
+    if (dial > -150 && dial < 150)
+        fric_armed = 1;
+    if (fric_armed && dial <= -400 && (now_ms - fric_lock_ms) > 300.0f)
+    {
+        fric_latched = !fric_latched;
+        dbg_fric_toggles++;
+        fric_armed = 0;
+        fric_lock_ms = now_ms;
+    }
+    shoot_cmd_send.friction_mode = fric_latched ? FRICTION_ON : FRICTION_OFF;
+
+    // 上拨到阈值(>=4500)后:进入瞬间打一发;停留<200ms就松开 → 这一发就是单发
+    // 停留>=200ms → 切换为连发;离开该区间即停
+    static uint8_t burst_region = 0;          // 是否处于连发阈值区间内
+    static uint8_t single_fired = 0;          // 本次进入是否已经触发过单发
+    static float region_since_ms = 0.0f;      // 进入区间的时间
+    static float last_trigger_ms = -10000.0f; // 上次触发单发的时间(用于去抖)
+
+    if (dial >= 4500)
+    {
+        // 必须"离开过区间"且距上次触发>300ms,才允许开始新的一次触发(防止拨轮抖动/回弹重复触发)
+        if (!burst_region && (now_ms - last_trigger_ms) > 300.0f)
+        {
+            burst_region = 1;
+            single_fired = 0;
+            region_since_ms = now_ms;
+        }
+
+        if (burst_region)
+        {
+            if (!single_fired) // 进入瞬间:先打一发
+            {
+                shoot_cmd_send.load_mode = LOAD_1_BULLET;
+                single_fired = 1;
+                last_trigger_ms = now_ms;
+            }
+            else if ((now_ms - region_since_ms) >= 200.0f) // 停留超过0.2s:连发
+                shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+            else
+                shoot_cmd_send.load_mode = LOAD_1_BULLET;
+        }
+        else
+        {
+            shoot_cmd_send.load_mode = LOAD_STOP; // 去抖窗口内不重复触发
+        }
+    }
     else
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
-    // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
-    if (rc_data[TEMP].rc.dial < -500)
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-    else
-        shoot_cmd_send.load_mode = LOAD_STOP;
+    {
+        burst_region = 0;
+        // 单发触发后400ms内继续走角度环,保证这一发能打完
+        if (single_fired && (now_ms - last_trigger_ms) < 400.0f)
+            shoot_cmd_send.load_mode = LOAD_1_BULLET;
+        else
+        {
+            shoot_cmd_send.load_mode = LOAD_STOP;
+            single_fired = 0;
+        }
+    }
+
     // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
     shoot_cmd_send.shoot_rate = 8;
 }
@@ -288,31 +349,38 @@ static void MouseKeySet()
 }
 
 /**
- * @brief  紧急停止,包括遥控器左上侧拨轮打满/重要模块离线/双板通信失效等
- *         停止的阈值'300'待修改成合适的值,或改为开关控制.
+ * @brief  紧急停止
+ *         急停输入改为左开关拨到中位(视觉模式当前未实现,正好复用),因为拨轮已用于发射控制
+ *         (上端连发/下端单发),不能再拿拨轮做急停;恢复:左开关离开中位且右开关拨到上
  *
  * @todo   后续修改为遥控器离线则电机停止(关闭遥控器急停),通过给遥控器模块添加daemon实现
  *
  */
 static void EmergencyHandler()
 {
-    // 拨轮的向下拨超过一半进入急停模式.注意向打时下拨轮是正
-    if (rc_data[TEMP].rc.dial > 300 || robot_state == ROBOT_STOP) // 还需添加重要应用和模块离线的判断
-    {
+    // 左开关中位 = 急停
+    if (switch_is_mid(rc_data[TEMP].rc.switch_left))
         robot_state = ROBOT_STOP;
+
+    if (robot_state == ROBOT_STOP)
+    {
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
-        LOGERROR("[CMD] emergency stop!");
+        fric_latched = 0; // 急停后摩擦轮开关复位为关
+        // 左开关离开中位 + 右开关拨上 才恢复
+        if (switch_is_up(rc_data[TEMP].rc.switch_right) && !switch_is_mid(rc_data[TEMP].rc.switch_left))
+        {
+            robot_state = ROBOT_READY;
+            shoot_cmd_send.shoot_mode = SHOOT_ON;
+            LOGINFO("[CMD] reinstate, robot ready");
+        }
     }
-    // 遥控器右侧开关为[上],恢复正常运行
-    if (switch_is_up(rc_data[TEMP].rc.switch_right))
+    else if (switch_is_up(rc_data[TEMP].rc.switch_right))
     {
-        robot_state = ROBOT_READY;
         shoot_cmd_send.shoot_mode = SHOOT_ON;
-        LOGINFO("[CMD] reinstate, robot ready");
     }
 }
 
