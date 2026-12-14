@@ -150,46 +150,36 @@ static void CalcOffsetAngle()
 }
 
 /**
- * @brief 控制输入为遥控器(调试时)的模式和控制量设置
+ * @brief 遥控器控制: 拨码开关模式、左右摇杆控制和拨轮发射控制
  *
  */
 static void RemoteControlSet()
 {
-    // 控制底盘和云台运行模式,云台待添加,云台是否始终使用IMU数据?
-    if (switch_is_down(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[下],底盘跟随云台
-    {
+    robot_state = ROBOT_READY;
+
+    // 右拨码开关: 上=小陀螺模式, 中=底盘跟随云台, 下=底盘不跟随
+    if (switch_is_up(rc_data[TEMP].rc.switch_right))
         chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    }
-    else if (switch_is_mid(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[中],底盘和云台分离,底盘保持不转动
-    {
+    else if (switch_is_mid(rc_data[TEMP].rc.switch_right))
+        chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
+    else if (switch_is_down(rc_data[TEMP].rc.switch_right))
         chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_FREE_MODE;
-    }
-
-    // 云台参数,确定云台控制数据
-    if (switch_is_mid(rc_data[TEMP].rc.switch_left)) // 左侧开关状态为[中],视觉模式
-    {
-        // 待添加,视觉会发来和目标的误差,同样将其转化为total angle的增量进行控制
-        // ...
-    }
-    // 左侧开关状态为[下],或视觉未识别到目标,纯遥控器拨杆控制
-    if (switch_is_down(rc_data[TEMP].rc.switch_left) || vision_recv_data->target_state == NO_TARGET)
-    { // 按照摇杆的输出大小进行角度增量,增益系数需调整
-        gimbal_cmd_send.yaw += 0.005f * (float)rc_data[TEMP].rc.rocker_l_;
-        gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_l1;
-    }
-    // 云台软件限位
-
-    // 底盘参数,目前没有加入小陀螺(调试似乎暂时没有必要),系数需要调整
-    chassis_cmd_send.vx = 10.0f * (float)rc_data[TEMP].rc.rocker_r_; // _水平方向
-    chassis_cmd_send.vy = 10.0f * (float)rc_data[TEMP].rc.rocker_r1; // 1数值方向
-
-    // 发射参数
-    if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],弹舱打开
-        ;                                            // 弹舱舵机控制,待添加servo_motor模块,开启
     else
-        ; // 弹舱舵机控制,待添加servo_motor模块,关闭
+        chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+
+    // 云台使用IMU姿态反馈, 操作手模式和自瞄模式均为GYRO模式
+    gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+
+    // 右摇杆控制云台视角: 水平->yaw, 竖直->pitch
+    gimbal_cmd_send.yaw += 0.005f * (float)rc_data[TEMP].rc.rocker_r_;
+    gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_r1;
+
+    // 左摇杆控制底盘平移方向: 上下->前后(vx), 左右->平移(vy)
+    chassis_cmd_send.vx = 10.0f * (float)rc_data[TEMP].rc.rocker_l1;
+    chassis_cmd_send.vy = 10.0f * (float)rc_data[TEMP].rc.rocker_l_;
+
+    // 非停机模式允许发射机构工作
+    shoot_cmd_send.shoot_mode = SHOOT_ON;
 
     // 发射参数:拨轮只用上拨(正值),下端不再使用
     //   上拨到连发阈值(>=4500):刚进入打一发(单发);停留超过200ms转为连发;离开即停
@@ -265,123 +255,34 @@ static void RemoteControlSet()
 }
 
 /**
- * @brief 输入为键鼠时模式和控制量设置
- *
+ * @brief 自瞄模式: 视觉有目标时直接使用视觉给出的云台目标角度
+ *        当前 master_process 的视觉 flag_register 尚未解析, target_state 可能一直为 NO_TARGET;
+ *        没有目标时保留操作手摇杆控制(RemoteControlSet已经处理)
  */
-static void MouseKeySet()
+static void AutoAimSet()
 {
-    chassis_cmd_send.vx = rc_data[TEMP].key[KEY_PRESS].w * 300 - rc_data[TEMP].key[KEY_PRESS].s * 300; // 系数待测
-    chassis_cmd_send.vy = rc_data[TEMP].key[KEY_PRESS].s * 300 - rc_data[TEMP].key[KEY_PRESS].d * 300;
-
-    gimbal_cmd_send.yaw += (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
-    gimbal_cmd_send.pitch += (float)rc_data[TEMP].mouse.y / 660 * 10;
-
-    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_Z] % 3) // Z键设置弹速
+    if (vision_recv_data->target_state != NO_TARGET)
     {
-    case 0:
-        shoot_cmd_send.bullet_speed = 15;
-        break;
-    case 1:
-        shoot_cmd_send.bullet_speed = 18;
-        break;
-    default:
-        shoot_cmd_send.bullet_speed = 30;
-        break;
-    }
-    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_E] % 4) // E键设置发射模式
-    {
-    case 0:
-        shoot_cmd_send.load_mode = LOAD_STOP;
-        break;
-    case 1:
-        shoot_cmd_send.load_mode = LOAD_1_BULLET;
-        break;
-    case 2:
-        shoot_cmd_send.load_mode = LOAD_3_BULLET;
-        break;
-    default:
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-        break;
-    }
-    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_R] % 2) // R键开关弹舱
-    {
-    case 0:
-        shoot_cmd_send.lid_mode = LID_OPEN;
-        break;
-    default:
-        shoot_cmd_send.lid_mode = LID_CLOSE;
-        break;
-    }
-    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_F] % 2) // F键开关摩擦轮
-    {
-    case 0:
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
-        break;
-    default:
-        shoot_cmd_send.friction_mode = FRICTION_ON;
-        break;
-    }
-    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_C] % 4) // C键设置底盘速度
-    {
-    case 0:
-        chassis_cmd_send.chassis_speed_buff = 40;
-        break;
-    case 1:
-        chassis_cmd_send.chassis_speed_buff = 60;
-        break;
-    case 2:
-        chassis_cmd_send.chassis_speed_buff = 80;
-        break;
-    default:
-        chassis_cmd_send.chassis_speed_buff = 100;
-        break;
-    }
-    switch (rc_data[TEMP].key[KEY_PRESS].shift) // 待添加 按shift允许超功率 消耗缓冲能量
-    {
-    case 1:
-
-        break;
-
-    default:
-
-        break;
+        gimbal_cmd_send.yaw = vision_recv_data->yaw;
+        gimbal_cmd_send.pitch = vision_recv_data->pitch;
     }
 }
 
 /**
- * @brief  紧急停止
- *         急停输入改为左开关拨到中位(视觉模式当前未实现,正好复用),因为拨轮已用于发射控制
- *         (上端连发/下端单发),不能再拿拨轮做急停;恢复:左开关离开中位且右开关拨到上
- *
- * @todo   后续修改为遥控器离线则电机停止(关闭遥控器急停),通过给遥控器模块添加daemon实现
- *
+ * @brief 整车停机: 云台、底盘、发射机构全部停止
  */
-static void EmergencyHandler()
+static void StopRobotSet()
 {
-    // 左开关中位 = 急停
-    if (switch_is_mid(rc_data[TEMP].rc.switch_left))
-        robot_state = ROBOT_STOP;
-
-    if (robot_state == ROBOT_STOP)
-    {
-        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
-        chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
-        shoot_cmd_send.shoot_mode = SHOOT_OFF;
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
-        shoot_cmd_send.load_mode = LOAD_STOP;
-        fric_latched = 0; // 急停后摩擦轮开关复位为关
-        // 左开关离开中位 + 右开关拨上 才恢复
-        if (switch_is_up(rc_data[TEMP].rc.switch_right) && !switch_is_mid(rc_data[TEMP].rc.switch_left))
-        {
-            robot_state = ROBOT_READY;
-            shoot_cmd_send.shoot_mode = SHOOT_ON;
-            LOGINFO("[CMD] reinstate, robot ready");
-        }
-    }
-    else if (switch_is_up(rc_data[TEMP].rc.switch_right))
-    {
-        shoot_cmd_send.shoot_mode = SHOOT_ON;
-    }
+    robot_state = ROBOT_STOP;
+    chassis_cmd_send.vx = 0.0f;
+    chassis_cmd_send.vy = 0.0f;
+    chassis_cmd_send.wz = 0.0f;
+    chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+    gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+    shoot_cmd_send.shoot_mode = SHOOT_OFF;
+    shoot_cmd_send.friction_mode = FRICTION_OFF;
+    shoot_cmd_send.load_mode = LOAD_STOP;
+    fric_latched = 0;
 }
 
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
@@ -400,19 +301,28 @@ void RobotCMDTask()
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     CalcOffsetAngle();
-    // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
-    if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
-        RemoteControlSet();
-    else if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[上],键盘控制
-        MouseKeySet();
 
-    EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
+    // 左拨码开关: 上=自瞄模式, 中=操作手模式, 下=整车停机
+    if (switch_is_up(rc_data[TEMP].rc.switch_left))
+    {
+        RemoteControlSet();
+        AutoAimSet();
+    }
+    else if (switch_is_mid(rc_data[TEMP].rc.switch_left))
+    {
+        RemoteControlSet();
+    }
+    else
+    {
+        // 下拨停机; 开关值异常(如遥控器离线时数据全0)也停机
+        StopRobotSet();
+    }
 
     // 设置视觉发送数据,还需增加加速度和角速度数据
     // VisionSetFlag(chassis_fetch_data.enemy_color,,chassis_fetch_data.bullet_speed)
 
     // 推送消息,双板通信,视觉通信等
-    // 其他应用所需的控制数据在remotecontrolsetmode和mousekeysetmode中完成设置
+    // 其他应用所需的控制数据在RemoteControlSet()中完成设置
 #ifdef ONE_BOARD
     PubPushMessage(chassis_cmd_pub, (void *)&chassis_cmd_send);
 #endif // ONE_BOARD
