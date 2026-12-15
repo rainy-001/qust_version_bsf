@@ -324,8 +324,8 @@ void QuaternionUpdate(float *q, float gx, float gy, float gz, float dt)
 void QuaternionToEularAngle(float *q, float *Yaw, float *Pitch, float *Roll)
 {
     *Yaw = atan2f(2.0f * (q[0] * q[3] + q[1] * q[2]), 2.0f * (q[0] * q[0] + q[1] * q[1]) - 1.0f) * 57.295779513f;
-    *Pitch = atan2f(2.0f * (q[0] * q[1] + q[2] * q[3]), 2.0f * (q[0] * q[0] + q[3] * q[3]) - 1.0f) * 57.295779513f;
-    *Roll = asinf(2.0f * (q[0] * q[2] - q[1] * q[3])) * 57.295779513f;
+    *Pitch = asinf(2.0f * (q[0] * q[2] - q[1] * q[3])) * 57.295779513f;
+    *Roll = atan2f(2.0f * (q[0] * q[1] + q[2] * q[3]), 2.0f * (q[0] * q[0] + q[3] * q[3]) - 1.0f) * 57.295779513f;
 }
 
 /**
@@ -344,7 +344,7 @@ void EularAngleToQuaternion(float Yaw, float Pitch, float Roll, float *q)
     sinYaw = arm_sin_f32(Yaw / 2);
     sinRoll = arm_sin_f32(Roll / 2);
     q[0] = cosPitch * cosRoll * cosYaw + sinPitch * sinRoll * sinYaw;
-    q[1] = sinPitch * cosRoll * cosYaw - cosPitch * sinRoll * sinYaw;
-    q[2] = sinPitch * cosRoll * sinYaw + cosPitch * sinRoll * cosYaw;
+    q[1] = cosYaw * cosPitch * sinRoll - sinYaw * sinPitch * cosRoll;
+    q[2] = cosYaw * sinPitch * cosRoll + sinYaw * cosPitch * sinRoll;
     q[3] = cosPitch * cosRoll * sinYaw - sinPitch * sinRoll * cosYaw;
 }

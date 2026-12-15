@@ -171,8 +171,9 @@ static void RemoteControlSet()
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
 
     // 右摇杆控制云台视角: 水平->yaw, 竖直->pitch
-    gimbal_cmd_send.yaw += 0.005f * (float)rc_data[TEMP].rc.rocker_r_;
-    gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_r1;
+    // 方向与Qust验证过的摇杆方向一致(对应Qust的kYawSign/kPitchSign=-1)
+    gimbal_cmd_send.yaw -= 0.005f * (float)rc_data[TEMP].rc.rocker_r_;
+    gimbal_cmd_send.pitch -= 0.001f * (float)rc_data[TEMP].rc.rocker_r1;
 
     // 左摇杆控制底盘平移方向: 上下->前后(vx), 左右->平移(vy)
     chassis_cmd_send.vx = 10.0f * (float)rc_data[TEMP].rc.rocker_l1;
