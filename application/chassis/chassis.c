@@ -115,6 +115,7 @@ void ChassisInit()
         },
         .recv_data_len = sizeof(Chassis_Ctrl_Cmd_s),
         .send_data_len = sizeof(Chassis_Upload_Data_s),
+        .daemon_count = 20, // 100Hz守护任务下约200ms未收到有效指令即离线
     };
     chasiss_can_comm = CANCommInit(&comm_conf); // can comm初始化
 #endif                                          // CHASSIS_BOARD
@@ -176,13 +177,22 @@ static void EstimateSpeed()
 /* 机器人底盘控制核心任务 */
 void ChassisTask()
 {
-    // 后续增加没收到消息的处理(双板的情况)
     // 获取新的控制信息
 #ifdef ONE_BOARD
     SubGetMessage(chassis_sub, &chassis_cmd_recv);
 #endif
 #ifdef CHASSIS_BOARD
+    const uint8_t can_comm_online = CANCommIsOnline(chasiss_can_comm);
     chassis_cmd_recv = *(Chassis_Ctrl_Cmd_s *)CANCommGet(chasiss_can_comm);
+    if (!can_comm_online)
+    {
+        // 双板通信离线/指令超时: 丢弃旧指令, 强制停车
+        chassis_cmd_recv.vx = 0.0f;
+        chassis_cmd_recv.vy = 0.0f;
+        chassis_cmd_recv.wz = 0.0f;
+        chassis_cmd_recv.offset_angle = 0.0f;
+        chassis_cmd_recv.chassis_mode = CHASSIS_ZERO_FORCE;
+    }
 #endif // CHASSIS_BOARD
 
     float power_limit = referee_data->GameRobotState.chassis_power_limit; // 设置功率限制
