@@ -22,6 +22,8 @@
 #include "daemon.h"
 #include "dji_motor.h"
 
+// 未从裁判系统获取到有效功率上限时使用的默认底盘功率上限(W)
+#define CHASSIS_DEFAULT_POWER_LIMIT 120.0f
 
 DJIMotorInstance *PowerControlInit(Motor_Init_Config_s *config);
 

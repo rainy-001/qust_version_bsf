@@ -15,7 +15,8 @@ static DJIMotorInstance *dji_motor_instance[DJI_MOTOR_CNT] = {NULL}; // 会在co
 static float initial_torque[4];                                      // 电机输出轴实际转矩，单位N·m
 static float A, B, C;                                                // 测试用
 static float power_control_out[4], initial_give_power[4];            // 电机输出功率
-static float chassis_max_power, chassis_power, initial_total_power = 0.0f;
+static float chassis_max_power = CHASSIS_DEFAULT_POWER_LIMIT;
+static float chassis_power, initial_total_power = 0.0f;
 /**
  * @brief 由于DJI电机发送以四个一组的形式进行,故对其进行特殊处理,用6个(2can*3group)can_instance专门负责发送
  *        该变量将在 DJIMotorControl() 中使用,分组在 MotorSenderGrouping()中进行
@@ -292,9 +293,12 @@ void PowerControl()
             float a = K1[i];
             float b = TORQUE_COEF * POWER_COEF * pid_measure;
             float c = K2[i] * pid_measure * pid_measure - initial_give_power[i] + constant[i];
+            float discriminant = b * b - 4 * a * c;
+            if (discriminant < 0.0f) // 目标功率低于静态损耗时避免对负数开方产生NaN
+                discriminant = 0.0f;
             if (power_control_out[i] > 0)
             {
-                power_control_out[i] = (-b + sqrt(b * b - 4 * a * c)) / (2 * a);
+                power_control_out[i] = (-b + sqrt(discriminant)) / (2 * a);
                 if (power_control_out[i] > 15000)
                 {
                     power_control_out[i] = 15000;
@@ -302,7 +306,7 @@ void PowerControl()
             }
             else
             {
-                power_control_out[i] = (-b - sqrt(b * b - 4 * a * c)) / (2 * a);
+                power_control_out[i] = (-b - sqrt(discriminant)) / (2 * a);
                 if (power_control_out[i] < -15000)
                 {
                     power_control_out[i] = -15000;
