@@ -5,6 +5,7 @@
 #include "message_center.h"
 #include "bsp_dwt.h"
 #include "general_def.h"
+#include <math.h>
 
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
 static DJIMotorInstance *friction_l, *friction_r, *loader; // 拨盘电机
@@ -18,6 +19,147 @@ static Shoot_Upload_Data_s shoot_feedback_data; // 来自cmd的发射控制信�
 // 单发/三连发:只在进入该模式的那一拍累加一次目标角度,避免200Hz周期内反复累加导致飞车
 static float single_target_angle = 0.0f;
 static loader_mode_e last_load_mode = LOAD_STOP;
+
+/* 拨盘卡弹检测与自动排卡参数。real_current 为 DJI 原始电流反馈量。 */
+#define LOADER_JAM_CURRENT_THRESHOLD 6000
+#define LOADER_JAM_SPEED_THRESHOLD 300.0f
+#define LOADER_JAM_ANGLE_ERROR_THRESHOLD 80.0f
+#define LOADER_JAM_DETECT_DELAY_MS 160.0f
+#define LOADER_REVERSE_SPEED -3000.0f
+#define LOADER_REVERSE_TIME_MS 180.0f
+#define LOADER_MAX_JAM_RETRIES 3u
+#define LOADER_HEALTHY_RESET_MS 500.0f
+
+typedef enum
+{
+    LOADER_RECOVERY_NORMAL = 0,
+    LOADER_RECOVERY_REVERSE,
+    LOADER_RECOVERY_LATCHED,
+} loader_recovery_state_e;
+
+static loader_recovery_state_e loader_recovery_state = LOADER_RECOVERY_NORMAL;
+static uint8_t loader_jam_detecting = 0;
+static float loader_jam_start_ms = 0.0f;
+static float loader_reverse_end_ms = 0.0f;
+static uint8_t loader_jam_retry_count = 0;
+static float loader_healthy_start_ms = 0.0f;
+
+static uint8_t LoaderMotionRequested(loader_mode_e mode)
+{
+    return mode == LOAD_1_BULLET || mode == LOAD_3_BULLET || mode == LOAD_BURSTFIRE;
+}
+
+static uint8_t LoaderJamCondition(loader_mode_e mode)
+{
+    int32_t current = loader->measure.real_current;
+    if (current < 0)
+        current = -current;
+
+    /* 有较大电流但转速接近零，才认为存在卡弹迹象。 */
+    if (current < LOADER_JAM_CURRENT_THRESHOLD ||
+        fabsf(loader->measure.speed_aps) >= LOADER_JAM_SPEED_THRESHOLD)
+        return 0;
+
+    /* 单发/三发到达目标角度后会保持位置，不能把保持电流误判为卡弹。 */
+    if ((mode == LOAD_1_BULLET || mode == LOAD_3_BULLET) &&
+        fabsf(single_target_angle - loader->measure.total_angle) <= LOADER_JAM_ANGLE_ERROR_THRESHOLD)
+        return 0;
+
+    return 1;
+}
+
+static void LoaderClearJamState(void)
+{
+    loader_recovery_state = LOADER_RECOVERY_NORMAL;
+    loader_jam_detecting = 0;
+    loader_jam_start_ms = 0.0f;
+    loader_reverse_end_ms = 0.0f;
+    loader_jam_retry_count = 0;
+    loader_healthy_start_ms = 0.0f;
+}
+
+/*
+ * 卡弹处理：检测到持续大电流且低速后，短暂反转，再恢复原来的发射模式。
+ * 连续多次排卡失败后锁定拨盘，必须松开拨轮进入 LOAD_STOP 才能重新尝试。
+ */
+static void LoaderUpdateJamRecovery(float now_ms)
+{
+    if (shoot_cmd_recv.shoot_mode == SHOOT_OFF ||
+        !LoaderMotionRequested(shoot_cmd_recv.load_mode))
+    {
+        LoaderClearJamState();
+        return;
+    }
+
+    if (loader_recovery_state == LOADER_RECOVERY_REVERSE)
+    {
+        if (now_ms < loader_reverse_end_ms)
+        {
+            DJIMotorOuterLoop(loader, SPEED_LOOP);
+            DJIMotorSetRef(loader, LOADER_REVERSE_SPEED);
+            return;
+        }
+
+        loader_recovery_state = LOADER_RECOVERY_NORMAL;
+        loader_jam_detecting = 0;
+    }
+
+    if (loader_recovery_state == LOADER_RECOVERY_LATCHED)
+    {
+        DJIMotorOuterLoop(loader, SPEED_LOOP);
+        DJIMotorSetRef(loader, 0);
+        return;
+    }
+
+    if (!LoaderJamCondition(shoot_cmd_recv.load_mode))
+    {
+        loader_jam_detecting = 0;
+        if (fabsf(loader->measure.speed_aps) >= LOADER_JAM_SPEED_THRESHOLD)
+        {
+            if (loader_healthy_start_ms <= 0.0f)
+                loader_healthy_start_ms = now_ms;
+            else if (now_ms - loader_healthy_start_ms >= LOADER_HEALTHY_RESET_MS)
+            {
+                // 连续正常运行一段时间后，允许下一次卡弹重新从0次排卡开始计数。
+                loader_jam_retry_count = 0;
+                loader_healthy_start_ms = now_ms;
+            }
+        }
+        else
+        {
+            loader_healthy_start_ms = 0.0f;
+        }
+        return;
+    }
+
+    loader_healthy_start_ms = 0.0f;
+
+    if (!loader_jam_detecting)
+    {
+        loader_jam_detecting = 1;
+        loader_jam_start_ms = now_ms;
+        return;
+    }
+
+    if (now_ms - loader_jam_start_ms < LOADER_JAM_DETECT_DELAY_MS)
+        return;
+
+    loader_jam_detecting = 0;
+    if (loader_jam_retry_count < LOADER_MAX_JAM_RETRIES)
+    {
+        loader_jam_retry_count++;
+        loader_recovery_state = LOADER_RECOVERY_REVERSE;
+        loader_reverse_end_ms = now_ms + LOADER_REVERSE_TIME_MS;
+        DJIMotorOuterLoop(loader, SPEED_LOOP);
+        DJIMotorSetRef(loader, LOADER_REVERSE_SPEED);
+    }
+    else
+    {
+        loader_recovery_state = LOADER_RECOVERY_LATCHED;
+        DJIMotorOuterLoop(loader, SPEED_LOOP);
+        DJIMotorSetRef(loader, 0);
+    }
+}
 
 void ShootInit()
 {
@@ -158,19 +300,26 @@ void ShootTask()
     // 连发模式,对速度闭环,射频后续修改为可变,目前固定为1Hz
     case LOAD_BURSTFIRE:
         DJIMotorOuterLoop(loader, SPEED_LOOP);
-        DJIMotorSetRef(loader, shoot_cmd_recv.shoot_rate * 360 * REDUCTION_RATIO_LOADER / 8);
-        // x颗/秒换算成速度: 已知一圈的载弹量,由此计算出1s需要转的角度,注意换算角速度(DJIMotor的速度单位是angle per second)
+        // 7齿拨盘：每发对应 ONE_BULLET_DELTA_ANGLE 度转子角度。
+        DJIMotorSetRef(loader, shoot_cmd_recv.shoot_rate * ONE_BULLET_DELTA_ANGLE);
+        // x颗/秒换算成速度,注意换算角速度(DJIMotor的速度单位是angle per second)
         break;
     // 拨盘反转,对速度闭环,后续增加卡弹检测(通过裁判系统剩余热量反馈和电机电流)
     // 也有可能需要从switch-case中独立出来
     case LOAD_REVERSE:
         DJIMotorOuterLoop(loader, SPEED_LOOP);
-        // ...
+        DJIMotorSetRef(loader, LOADER_REVERSE_SPEED);
         break;
     default:
         while (1)
             ; // 未知模式,停止运行,检查指针越界,内存溢出等问题
     }
+
+    /* 在正常参考值设置之后执行卡弹监测；排卡时会覆盖拨盘参考值。 */
+    LoaderUpdateJamRecovery(DWT_GetTimeline_ms());
+    shoot_feedback_data.loader_jammed = (loader_recovery_state == LOADER_RECOVERY_LATCHED);
+    shoot_feedback_data.loader_recovering = (loader_recovery_state == LOADER_RECOVERY_REVERSE);
+    shoot_feedback_data.loader_retry_count = loader_jam_retry_count;
 
     // 确定是否开启摩擦轮,后续可能修改为键鼠模式下始终开启摩擦轮(上场时建议一直开启)
     if (shoot_cmd_recv.friction_mode == FRICTION_ON)

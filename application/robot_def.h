@@ -204,8 +204,9 @@ typedef struct
 
 typedef struct
 {
-    // code to go here
-    // ...
+    uint8_t loader_jammed;      // 多次排卡失败后锁定
+    uint8_t loader_recovering;  // 正在执行反转排卡
+    uint8_t loader_retry_count; // 已执行的排卡次数
 } Shoot_Upload_Data_s;
 
 /* ----------------ui绘制所需----------------*/
