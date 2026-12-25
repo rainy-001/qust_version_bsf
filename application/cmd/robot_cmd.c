@@ -244,8 +244,8 @@ static void RemoteControlSet()
     else
     {
         burst_region = 0;
-        // 单发触发后400ms内继续走角度环,保证这一发能打完
-        if (single_fired && (now_ms - last_trigger_ms) < 400.0f)
+        // 单发触发后至少800ms内继续走角度环，给拨盘完成1851°转子角度留足时间
+        if (single_fired && (now_ms - last_trigger_ms) < 800.0f)
             shoot_cmd_send.load_mode = LOAD_1_BULLET;
         else
         {
