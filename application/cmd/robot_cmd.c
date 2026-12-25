@@ -16,6 +16,9 @@
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
 #define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
+// pitch目标角度限位(度): 编码器小值对应仰视(目标角为负),大值对应俯视(目标角为正)
+#define PITCH_UP_LIMIT_ANGLE ((float)(PITCH_ECD_UP_LIMIT - PITCH_HORIZON_ECD) * ECD_ANGLE_COEF_DJI)
+#define PITCH_DOWN_LIMIT_ANGLE ((float)(PITCH_ECD_DOWN_LIMIT - PITCH_HORIZON_ECD) * ECD_ANGLE_COEF_DJI)
 
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
@@ -318,6 +321,12 @@ void RobotCMDTask()
         // 下拨停机; 开关值异常(如遥控器离线时数据全0)也停机
         StopRobotSet();
     }
+
+    // pitch目标角度限位, 防止目标角不断累积到机械限位外
+    if (gimbal_cmd_send.pitch < PITCH_UP_LIMIT_ANGLE)
+        gimbal_cmd_send.pitch = PITCH_UP_LIMIT_ANGLE;
+    else if (gimbal_cmd_send.pitch > PITCH_DOWN_LIMIT_ANGLE)
+        gimbal_cmd_send.pitch = PITCH_DOWN_LIMIT_ANGLE;
 
     // 设置视觉发送数据,还需增加加速度和角速度数据
     // VisionSetFlag(chassis_fetch_data.enemy_color,,chassis_fetch_data.bullet_speed)

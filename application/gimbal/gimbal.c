@@ -6,6 +6,10 @@
 #include "general_def.h"
 #include "bmi088.h"
 
+// pitch目标角度限位(度): 编码器小值对应仰视(目标角为负),大值对应俯视(目标角为正)
+#define PITCH_UP_LIMIT_ANGLE ((float)(PITCH_ECD_UP_LIMIT - PITCH_HORIZON_ECD) * ECD_ANGLE_COEF_DJI)
+#define PITCH_DOWN_LIMIT_ANGLE ((float)(PITCH_ECD_DOWN_LIMIT - PITCH_HORIZON_ECD) * ECD_ANGLE_COEF_DJI)
+
 static attitude_t *gimba_IMU_data; // 云台IMU数据
 static DJIMotorInstance *yaw_motor, *pitch_motor;
 
@@ -218,6 +222,18 @@ static void GimbalPIDClearIntegrals(void)
     PIDClear(&pitch_motor->motor_controller.speed_PID);
 }
 
+/**
+ * @brief 限制pitch目标角, 防止指令超出编码器标定的上下限
+ */
+static float GimbalPitchLimit(float pitch_target)
+{
+    if (pitch_target < PITCH_UP_LIMIT_ANGLE)
+        pitch_target = PITCH_UP_LIMIT_ANGLE;
+    else if (pitch_target > PITCH_DOWN_LIMIT_ANGLE)
+        pitch_target = PITCH_DOWN_LIMIT_ANGLE;
+    return pitch_target;
+}
+
 /* 机器人云台控制核心任务,后续考虑只保留IMU控制,不再需要电机的反馈 */
 void GimbalTask()
 {
@@ -232,6 +248,8 @@ void GimbalTask()
         GimbalPIDClearIntegrals();
         gimbal_pid_clear_integrals = 0;
     }
+
+    float pitch_ref = GimbalPitchLimit(gimbal_cmd_recv.pitch);
 
     // @todo:现在已不再需要电机反馈,实际上可以始终使用IMU的姿态数据来作为云台的反馈,yaw电机的offset只是用来跟随底盘
     // 根据控制模式进行电机反馈切换和过渡,视觉模式在robot_cmd模块就已经设置好,gimbal只看yaw_ref和pitch_ref
@@ -251,7 +269,7 @@ void GimbalTask()
         DJIMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
         DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
-        DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+        DJIMotorSetRef(pitch_motor, pitch_ref);
         break;
     // 云台自由模式,使用编码器反馈,底盘和云台分离,仅云台旋转,一般用于调整云台姿态(英雄吊射等)/能量机关
     case GIMBAL_FREE_MODE: // 后续删除,或加入云台追地盘的跟随模式(响应速度更快)
@@ -262,7 +280,7 @@ void GimbalTask()
         DJIMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
         DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
-        DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
+        DJIMotorSetRef(pitch_motor, pitch_ref);
         break;
     default:
         break;
